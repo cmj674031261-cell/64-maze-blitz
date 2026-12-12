@@ -1,265 +1,269 @@
-"""64-Maze Blitz: fastest exact shortest-path solver (Python 3.13, stdlib only).
+"""Fastest solver for the 64-Maze Blitz.
 
-Reads a batch of grid mazes and writes, one line per maze, the minimum
-number of 4-directional steps from 'S' to 'E', or -1 if unreachable.
+Reads a batch of 1-64 mazes and prints, for each maze, the fewest
+4-directional steps from S to E, or -1 when E cannot be reached.
 
-I/O (both modes supported, because the two specs disagree):
-  * grading: read /input/<id>.in (the only file in /input), write
-    /output/<id>.out -- stdin is closed and stdout is not read there;
-  * listing sample check: read stdin, write stdout.
-File mode wins whenever /input holds a .in file.
+Two modes:
+  * stdin/stdout mode: read the whole batch from stdin, write one
+    answer per line to stdout.
+  * grading mode: when /input holds .in files, solve every
+    /input/<id>.in and write /output/<id>.out instead.  File mode
+    wins whenever such files exist, because in grading stdin is
+    closed and stdout is unread.
 
-Algorithm: balanced bidirectional BFS on a flat grid padded with walls.
-  * Flat int indices (cell = row*W + col) -- no (row, col) tuples, no dicts,
-    no sets, no heap. One index arithmetic step per neighbour.
-  * Padded border of '#' cells, so neighbour checks need no bounds tests.
-  * Two distance lists (one per side) double as visited sets.
-  * Each step expands the smaller frontier one level, so a start/end shut
-    in a tiny pocket costs only the pocket (the other side is barely
-    touched), while open grids get the usual bidirectional saving.
-  * Stops as soon as d_s + d_t >= best: no undiscovered path can beat it.
+Input format (both modes): the first token is the number of mazes,
+then per maze a line "R C" followed by R rows of C characters drawn
+from '.', '#', 'S' and 'E'.
+
+Only the standard library is used (os, sys).  No network access.
 """
 
 import os
 import sys
 
 WALL = 35  # ord('#')
+START = 83  # ord('S')
+END = 69  # ord('E')
 INF = 1 << 30
 
 
-def _bfs_single(grid, w, s, e):
-    """Plain level BFS (flat ints, bytearray visited). Best for small mazes,
-    where the two distance lists of the bidirectional search cost more
-    than they save."""
-    n = len(grid)
-    seen = bytearray(n)
-    seen[s] = 1
-    q = [s]
+def solve_plain(grid, width, start, target, total):
+    """Plain breadth-first search, used for small mazes.
+
+    grid is a flat bytearray where 1 means blocked (wall or padding)
+    and 0 means open.  Neighbours are index +/- width (vertical) and
+    +/- 1 (horizontal); the padded border is blocked, so horizontal
+    moves can never wrap around a row.
+    """
+    dist = [-1] * total
+    dist[start] = 0
+    queue = [start]
     head = 0
-    d = 0
-    g = grid
-    while head < len(q):
-        end = len(q)
-        d += 1
-        while head < end:
-            u = q[head]
-            head += 1
-            v = u - 1
-            if not seen[v] and g[v] != WALL:
-                if v == e:
-                    return d
-                seen[v] = 1
-                q.append(v)
-            v = u + 1
-            if not seen[v] and g[v] != WALL:
-                if v == e:
-                    return d
-                seen[v] = 1
-                q.append(v)
-            v = u - w
-            if not seen[v] and g[v] != WALL:
-                if v == e:
-                    return d
-                seen[v] = 1
-                q.append(v)
-            v = u + w
-            if not seen[v] and g[v] != WALL:
-                if v == e:
-                    return d
-                seen[v] = 1
-                q.append(v)
+    while head < len(queue):
+        node = queue[head]
+        head += 1
+        step = dist[node] + 1
+        up = node - width
+        if grid[up] == 0 and dist[up] < 0:
+            if up == target:
+                return step
+            dist[up] = step
+            queue.append(up)
+        down = node + width
+        if grid[down] == 0 and dist[down] < 0:
+            if down == target:
+                return step
+            dist[down] = step
+            queue.append(down)
+        left = node - 1
+        if grid[left] == 0 and dist[left] < 0:
+            if left == target:
+                return step
+            dist[left] = step
+            queue.append(left)
+        right = node + 1
+        if grid[right] == 0 and dist[right] < 0:
+            if right == target:
+                return step
+            dist[right] = step
+            queue.append(right)
     return -1
 
 
-def _bfs(grid, w, s, e):
-    """Shortest S->E steps on padded grid `grid` (bytearray), width w."""
-    # Adjacent? Answer without any search.
-    if e == s - 1 or e == s + 1 or e == s - w or e == s + w:
-        return 1
-    n = len(grid)
-    if n < 1200:
-        return _bfs_single(grid, w, s, e)
-    ds = [-1] * n
-    dt = [-1] * n
-    ds[s] = 0
-    dt[e] = 0
-    qs = [s]
-    qt = [e]
-    hs = 0
-    ht = 0
-    d_s = 0
-    d_t = 0
+def solve_bidirectional(grid, width, start, target, total):
+    """Balanced bidirectional BFS, used for large mazes.
+
+    Both frontiers expand one level at a time and the smaller frontier
+    is always expanded next.  Whenever an expansion reaches a cell
+    already visited from the other side, the two distances add up to
+    a candidate answer.  Once the best candidate is no larger than
+    the sum of the two current levels, no undiscovered meeting can
+    beat it, so the search stops.
+    """
+    dist_start = [-1] * total
+    dist_end = [-1] * total
+    dist_start[start] = 0
+    dist_end[target] = 0
+    front_start = [start]
+    front_end = [target]
+    level_start = 0
+    level_end = 0
     best = INF
-    g = grid
-
-    while hs < len(qs) and ht < len(qt):
-        if len(qs) - hs <= len(qt) - ht:
-            # Expand S one level.
-            end = len(qs)
-            nd = d_s + 1
-            while hs < end:
-                u = qs[hs]
-                hs += 1
-                v = u - 1
-                if ds[v] < 0 and g[v] != WALL:
-                    if dt[v] >= 0:
-                        c = nd + dt[v]
-                        if c < best:
-                            best = c
+    while front_start and front_end:
+        if len(front_start) <= len(front_end):
+            level_start += 1
+            nxt = []
+            for node in front_start:
+                up = node - width
+                if grid[up] == 0 and dist_start[up] < 0:
+                    dist_start[up] = level_start
+                    if dist_end[up] >= 0:
+                        cand = level_start + dist_end[up]
+                        if cand < best:
+                            best = cand
                     else:
-                        ds[v] = nd
-                        qs.append(v)
-                v = u + 1
-                if ds[v] < 0 and g[v] != WALL:
-                    if dt[v] >= 0:
-                        c = nd + dt[v]
-                        if c < best:
-                            best = c
+                        nxt.append(up)
+                down = node + width
+                if grid[down] == 0 and dist_start[down] < 0:
+                    dist_start[down] = level_start
+                    if dist_end[down] >= 0:
+                        cand = level_start + dist_end[down]
+                        if cand < best:
+                            best = cand
                     else:
-                        ds[v] = nd
-                        qs.append(v)
-                v = u - w
-                if ds[v] < 0 and g[v] != WALL:
-                    if dt[v] >= 0:
-                        c = nd + dt[v]
-                        if c < best:
-                            best = c
+                        nxt.append(down)
+                left = node - 1
+                if grid[left] == 0 and dist_start[left] < 0:
+                    dist_start[left] = level_start
+                    if dist_end[left] >= 0:
+                        cand = level_start + dist_end[left]
+                        if cand < best:
+                            best = cand
                     else:
-                        ds[v] = nd
-                        qs.append(v)
-                v = u + w
-                if ds[v] < 0 and g[v] != WALL:
-                    if dt[v] >= 0:
-                        c = nd + dt[v]
-                        if c < best:
-                            best = c
+                        nxt.append(left)
+                right = node + 1
+                if grid[right] == 0 and dist_start[right] < 0:
+                    dist_start[right] = level_start
+                    if dist_end[right] >= 0:
+                        cand = level_start + dist_end[right]
+                        if cand < best:
+                            best = cand
                     else:
-                        ds[v] = nd
-                        qs.append(v)
-            d_s = nd
+                        nxt.append(right)
+            front_start = nxt
+            if best <= level_start + level_end:
+                break
         else:
-            # Expand T one level (mirror image).
-            end = len(qt)
-            nd = d_t + 1
-            while ht < end:
-                u = qt[ht]
-                ht += 1
-                v = u - 1
-                if dt[v] < 0 and g[v] != WALL:
-                    if ds[v] >= 0:
-                        c = nd + ds[v]
-                        if c < best:
-                            best = c
+            level_end += 1
+            nxt = []
+            for node in front_end:
+                up = node - width
+                if grid[up] == 0 and dist_end[up] < 0:
+                    dist_end[up] = level_end
+                    if dist_start[up] >= 0:
+                        cand = level_end + dist_start[up]
+                        if cand < best:
+                            best = cand
                     else:
-                        dt[v] = nd
-                        qt.append(v)
-                v = u + 1
-                if dt[v] < 0 and g[v] != WALL:
-                    if ds[v] >= 0:
-                        c = nd + ds[v]
-                        if c < best:
-                            best = c
+                        nxt.append(up)
+                down = node + width
+                if grid[down] == 0 and dist_end[down] < 0:
+                    dist_end[down] = level_end
+                    if dist_start[down] >= 0:
+                        cand = level_end + dist_start[down]
+                        if cand < best:
+                            best = cand
                     else:
-                        dt[v] = nd
-                        qt.append(v)
-                v = u - w
-                if dt[v] < 0 and g[v] != WALL:
-                    if ds[v] >= 0:
-                        c = nd + ds[v]
-                        if c < best:
-                            best = c
+                        nxt.append(down)
+                left = node - 1
+                if grid[left] == 0 and dist_end[left] < 0:
+                    dist_end[left] = level_end
+                    if dist_start[left] >= 0:
+                        cand = level_end + dist_start[left]
+                        if cand < best:
+                            best = cand
                     else:
-                        dt[v] = nd
-                        qt.append(v)
-                v = u + w
-                if dt[v] < 0 and g[v] != WALL:
-                    if ds[v] >= 0:
-                        c = nd + ds[v]
-                        if c < best:
-                            best = c
+                        nxt.append(left)
+                right = node + 1
+                if grid[right] == 0 and dist_end[right] < 0:
+                    dist_end[right] = level_end
+                    if dist_start[right] >= 0:
+                        cand = level_end + dist_start[right]
+                        if cand < best:
+                            best = cand
                     else:
-                        dt[v] = nd
-                        qt.append(v)
-            d_t = nd
-        if best != INF and d_s + d_t >= best:
-            return best
-    return -1 if best == INF else best
+                        nxt.append(right)
+            front_end = nxt
+            if best <= level_start + level_end:
+                break
+    return best if best != INF else -1
 
 
-def solve(data):
-    """data: whole input bytes -> answer bytes (one line per maze)."""
-    if data[:3] == b"\xef\xbb\xbf":
-        data = data[3:]
-    lines = data.splitlines()
-    if not lines:
-        return b""
-    t = int(lines[0])
-    idx = 1
-    out = []
-    nlines = len(lines)
-    for _ in range(t):
-        # Spec guarantees no blank lines; skip defensively anyway.
-        while idx < nlines and not lines[idx]:
-            idx += 1
-        r, c = lines[idx].split()
-        rows = int(r)
-        cols = int(c)
-        idx += 1
-        first = idx
-        idx += rows
-        s_r = s_c = e_r = e_c = 0
-        has_wall = False
-        for ri in range(rows):
-            row = lines[first + ri]
-            if row.find(b"#") >= 0:
-                has_wall = True
-            j = row.find(b"S")
-            if j >= 0:
-                s_r, s_c = ri, j
-            j = row.find(b"E")
-            if j >= 0:
-                e_r, e_c = ri, j
-        if not has_wall:
-            # No walls at all: the shortest path is the Manhattan distance.
-            # The per-row scans above run in C, and the padded grid is
-            # never even allocated for such a maze (hidden test f07 is 19
-            # open 81x120..120x120 grids).
-            out.append(str(abs(s_r - e_r) + abs(s_c - e_c)))
-            continue
-        w = cols + 2
-        grid = bytearray(b"#" * (w * (rows + 2)))
-        for ri in range(rows):
-            row = lines[first + ri]
-            base = (ri + 1) * w + 1
-            grid[base:base + cols] = row
-        s = (s_r + 1) * w + 1 + s_c
-        e = (e_r + 1) * w + 1 + e_c
-        out.append(str(_bfs(grid, w, s, e)))
-    return ("\n".join(out) + "\n").encode() if out else b""
+def solve_one(rows, nrows, ncols):
+    """Solve a single maze given as a list of byte rows."""
+    width = ncols + 2
+    total = width * (nrows + 2)
+    grid = bytearray(b"\x01") * total
+    start = -1
+    target = -1
+    walls = 0
+    for i in range(nrows):
+        row = rows[i]
+        base = (i + 1) * width + 1
+        for j in range(ncols):
+            ch = row[j]
+            if ch == WALL:
+                walls += 1
+                continue
+            grid[base + j] = 0
+            if ch == START:
+                start = base + j
+            elif ch == END:
+                target = base + j
+    if start < 0 or target < 0:
+        return -1
+    if start == target:
+        return 0
+    # Adjacent S/E shortcut: the answer is 1 without any search.
+    if (
+        start - width == target
+        or start + width == target
+        or start - 1 == target
+        or start + 1 == target
+    ):
+        return 1
+    # No-wall fast path: with nothing blocking the way, the shortest
+    # route is the Manhattan distance between S and E.
+    if walls == 0:
+        return abs(start // width - target // width) + abs(
+            start % width - target % width
+        )
+    if total < 1200:
+        return solve_plain(grid, width, start, target, total)
+    return solve_bidirectional(grid, width, start, target, total)
+
+
+def solve_batch(data):
+    """Solve every maze in one input blob; return the answer lines."""
+    tokens = data.split()
+    if not tokens:
+        return []
+    count = int(tokens[0])
+    pos = 1
+    answers = []
+    for _ in range(count):
+        if pos + 1 >= len(tokens):
+            break
+        nrows = int(tokens[pos])
+        ncols = int(tokens[pos + 1])
+        pos += 2
+        rows = tokens[pos : pos + nrows]
+        pos += nrows
+        answers.append(str(solve_one(rows, nrows, ncols)))
+    return answers
 
 
 def main():
-    in_path = None
-    out_path = None
+    in_dir = "/input"
     try:
-        names = os.listdir("/input")
+        names = os.listdir(in_dir)
     except OSError:
         names = []
-    in_files = sorted(n for n in names if n.endswith(".in"))
+    in_files = sorted(name for name in names if name.endswith(".in"))
     if in_files:
-        in_path = "/input/" + in_files[0]
-        out_path = "/output/" + in_files[0][:-3] + ".out"
-        with open(in_path, "rb") as f:
-            data = f.read()
-    else:
-        data = sys.stdin.buffer.read()
-    res = solve(data)
-    if out_path is not None:
         os.makedirs("/output", exist_ok=True)
-        with open(out_path, "wb") as f:
-            f.write(res)
-    else:
-        sys.stdout.buffer.write(res)
+        for name in in_files:
+            with open(os.path.join(in_dir, name), "rb") as handle:
+                data = handle.read()
+            answers = solve_batch(data)
+            out_name = name[:-3] + ".out"
+            with open(os.path.join("/output", out_name), "wb") as handle:
+                handle.write(("\n".join(answers) + "\n").encode())
+        return
+    data = sys.stdin.buffer.read()
+    answers = solve_batch(data)
+    if answers:
+        sys.stdout.write("\n".join(answers) + "\n")
 
 
 if __name__ == "__main__":
